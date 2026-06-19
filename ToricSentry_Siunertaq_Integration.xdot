@@ -1,0 +1,93 @@
+digraph ToricSentry_Siunertaq_Integration {
+    rankdir=LR;
+    node [shape=box, style=filled, fillcolor=white, fontname="Helvetica"];
+    edge [fontname="Helvetica", fontsize=10];
+
+    // --- Physical Layer: The "Wild" Space ---
+    subgraph cluster_physical {
+        label = "Physical Layer (2.4GHz Spectrum)";
+        style=dashed; color=red;
+        
+        ble_air [label="BLE Radio Waves\n(RSSI, MAC, Timing)", shape=cloud, fillcolor="#FFB6C1"];
+        skimmer [label="Malicious Device\n(ATM Skimmer / IoT Bot)", shape=box, fillcolor="#8B0000", fontcolor=white];
+        android_hw [label="Android Hardware\n(Bluetooth LE Controller)", shape=box, fillcolor="#006400", fontcolor=white];
+    }
+
+    // --- Perception Layer: ToricSentry Core ---
+    subgraph cluster_perception {
+        label = "Perception: ToricSentry (Kotlin/Java)";
+        style=solid; color=blue;
+        
+        ble_scanner [label="RealBleScanner\n(Native BLE Scan)", fillcolor="#ADD8E6"];
+        device_filter [label="DeviceFilter\n(Vendor ID Whitelist)", fillcolor="#ADD8E6"];
+        toric_core [label="DetectorCore\n(Toric Code Lattice Mapping)", fillcolor="#87CEEB"];
+        error_chains [label="Topological Error Chains\n(Anyons / Non-trivial Loops)", shape=ellipse, fillcolor="#87CEEB"];
+    }
+
+    // --- Translation Layer: The "Bridge" ---
+    subgraph cluster_translation {
+        label = "Translation: BleToricBridge (Scala 3)";
+        style=solid; color=purple;
+        
+        kotlin_interop [label="JNI / Java Interop\n(Kotlin Data -> Scala Case Class)", fillcolor="#DDA0DD"];
+        perm_mapping [label="permToCodeword\n(Error Chain -> Perm (Fin 24))", fillcolor="#DDA0DD"];
+        kak_decomp [label="kakApplyFromPerm\n(KAK Decomposition / Lie Group)", fillcolor="#DDA0DD"];
+    }
+
+    // --- Verification Layer: Siunertaq Core ---
+    subgraph cluster_verification {
+        label = "Verification: Siunertaq Mathematical Core";
+        style=solid; color=orange;
+        
+        golay_lattice [label="GolayWeight.W8\n(Orbit Size 759)", fillcolor="#FFDAB9"];
+        petersen_smt [label="PetersenSMTLib\n(Z3/Yices: UNSAT Check)", shape=hexagon, fillcolor="#FF8C00"];
+        phantom_phase [label="PhantomCarabiner\n(berryPhaseAngle Monitor)", fillcolor="#FFDAB9"];
+        coherence_thm [label="kak_integration_coherence\n(Theorem: Consistency Proof)", shape=doubleoctagon, fillcolor="#FFDAB9"];
+    }
+
+    // --- Action Layer: Topological Usurpation ---
+    subgraph cluster_action {
+        label = "Action: Active Topological Injection";
+        style=solid; color=darkgreen;
+        
+        stack_gen [label="StackInstr Generator\n(Golay Sequence Encoding)", fillcolor="#90EE90"];
+        ble_advertiser [label="BLE Advertiser\n(Manufacturer Specific Data)", fillcolor="#90EE90"];
+        counter_phase [label="Counter-Phase Beacon\n(Mathematically Optimized Noise)", shape=oval, fillcolor="#90EE90"];
+    }
+
+    // --- Connections ---
+    ble_air -> ble_scanner;
+    skimmer -> ble_air;
+    android_hw -> ble_scanner;
+    
+    ble_scanner -> device_filter;
+    device_filter -> toric_core;
+    toric_core -> error_chains;
+    
+    error_chains -> kotlin_interop;
+    kotlin_interop -> perm_mapping;
+    perm_mapping -> kak_decomp;
+    
+    kak_decomp -> golay_lattice;
+    kak_decomp -> phantom_phase;
+    
+    golay_lattice -> petersen_smt;
+    phantom_phase -> petersen_smt;
+    petersen_smt -> coherence_thm [label="Verified"];
+    
+    coherence_thm -> stack_gen [label="Generate Counter-Logic"];
+    stack_gen -> ble_advertiser;
+    ble_advertiser -> counter_phase;
+    
+    counter_phase -> ble_air [label="Inject Topological Noise", style=bold, color=red];
+    ble_air -> skimmer [label="Logical Collapse / Deadlock", style=bold, color=red];
+
+    // --- Annotations ---
+    note1 [label="Key: Toric Code Error -> Perm (Fin 24)", shape=plaintext, fontsize=8];
+    note2 [label="Key: KAK Decomposition extracts Geometric Structure", shape=plaintext, fontsize=8];
+    note3 [label="Key: Golay Weight ensures Topological Stability", shape=plaintext, fontsize=8];
+    
+    perm_mapping -> note1 [style=invis];
+    kak_decomp -> note2 [style=invis];
+    golay_lattice -> note3 [style=invis];
+}
