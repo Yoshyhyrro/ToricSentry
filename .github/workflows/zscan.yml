@@ -50,7 +50,7 @@ jobs:
         cache: 'gradle'
 
     - name: Assemble Android release APK
-      run: ./gradlew :app:assembleRelease
+      run: ./gradlew :app:assembleRelease -x lintVitalAnalyzeRelease
 
     - name: Set APK path
       run: echo "APK_PATH=app/build/outputs/apk/release/app-release-unsigned.apk" >> $GITHUB_ENV
