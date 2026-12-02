@@ -50,7 +50,7 @@ jobs:
 
     - name: Run Zimperium zScan
       if: ${{ env.ZSCAN_CLIENT_ENV != '' && env.ZSCAN_CLIENT_ID != '' && env.ZSCAN_CLIENT_SECRET != '' }}
-      uses: zimperium/zscanmarketplace@bfc6670f6648d796098c251ccefcfdb98983174d
+      uses: zimperium/zscanmarketplace@38c7ec55133604d52b38d61244c8a22ec3271e49
       timeout-minutes: 60
       with:
         # Zimperium Client Environment Name (from repo secrets)
