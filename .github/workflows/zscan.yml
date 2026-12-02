@@ -42,8 +42,8 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v7
 
-    - name: Set up JDK 17
-      uses: actions/setup-java@v6
+    - name: Set up JDK 27
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
       with:
         distribution: 'temurin'
         java-version: '27'
@@ -71,6 +71,6 @@ jobs:
 
     - name: Upload SARIF file
       if: ${{ env.ZSCAN_CLIENT_ENV != '' && env.ZSCAN_CLIENT_ID != '' && env.ZSCAN_CLIENT_SECRET != '' }}
-      uses: github/codeql-action/upload-sarif@v4
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934
       with:
         sarif_file: Zimperium.sarif
