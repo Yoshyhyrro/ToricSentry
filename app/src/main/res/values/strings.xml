@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">ToricSentry</string>
+    <string name="btn_run_detector_demo">Run Detector Demo</string>
+    <string name="btn_run_q_deformed_demo">Run Q-Deformed Demo</string>
+    <string name="btn_start_ble_scan">Start BLE Scan</string>
+    <string name="btn_stop_ble_scan">Stop BLE Scan</string>
+    <string name="log_ready">Ready</string>
 </resources>
