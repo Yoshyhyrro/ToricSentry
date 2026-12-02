@@ -1,51 +1,86 @@
-/**
- * main.kt — ToricCode Skimming Detector (BLE版)
- *
- * SerialPortManager を BleDeviceManager に完全置き換え。
- * Android の BluetoothLeScanner / BluetoothGatt API を想定した設計。
- *
- * 必要な Android パーミッション (AndroidManifest.xml):
- *   <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
- *                    android:usesPermissionFlags="neverForLocation" />
- *   <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
- *   <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />  ← API 30 以下
- *
- * build.gradle:
- *   implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3"
- */
-
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BLE 関連定数
-// ─────────────────────────────────────────────────────────────────────────────
+// -----------------------------------------------------------------------------
+// Logger abstraction
+// -----------------------------------------------------------------------------
 
-object BleConstants {
-    // スキミング検出センサー用カスタム GATT UUID（独自定義）
-    val SERVICE_UUID: UUID        = UUID.fromString("0000FFF0-0000-1000-8000-00805F9B34FB")
-    val CHAR_SENSOR_UUID: UUID    = UUID.fromString("0000FFF1-0000-1000-8000-00805F9B34FB")
-    val CHAR_BATTERY_UUID: UUID   = UUID.fromString("0000180F-0000-1000-8000-00805F9B34FB")
-    val DESCRIPTOR_CCC_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
+fun interface DetectionLogger {
+    fun log(level: Level, message: String)
 
-    const val SCAN_PERIOD_MS        = 10_000L  // スキャン継続時間
-    const val RSSI_THRESHOLD        = -80      // これ以下のデバイスは無視（dBm）
-    const val RECONNECT_DELAY_MS    = 3_000L   // 切断後の再接続待機時間
-    const val MAX_CONNECTED_DEVICES = 16       // 最大同時接続数（4×4グリッド分）
+    enum class Level { DEBUG, INFO, WARN, ERROR }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// データモデル
-// ─────────────────────────────────────────────────────────────────────────────
+object NoOpLogger : DetectionLogger {
+    override fun log(level: DetectionLogger.Level, message: String) = Unit
+}
+
+// -----------------------------------------------------------------------------
+// BLE constants & transport abstraction
+// -----------------------------------------------------------------------------
+
+object BleConstants {
+    val SERVICE_UUID: UUID = UUID.fromString("0000FFF0-0000-1000-8000-00805F9B34FB")
+    val CHAR_SENSOR_UUID: UUID = UUID.fromString("0000FFF1-0000-1000-8000-00805F9B34FB")
+    val CHAR_BATTERY_UUID: UUID = UUID.fromString("0000180F-0000-1000-8000-00805F9B34FB")
+    val DESCRIPTOR_CCC_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805F9B34FB")
+
+    const val SCAN_PERIOD_MS = 10_000L
+    const val RSSI_THRESHOLD = -80
+    const val RECONNECT_DELAY_MS = 3_000L
+    const val MAX_CONNECTED_DEVICES = 16
+}
+
+interface BleTransport {
+    fun startScan()
+    fun stopScan()
+    fun connect(macAddress: String)
+    fun disconnect(macAddress: String)
+}
+
+class NoOpBleTransport(
+    private val logger: DetectionLogger = NoOpLogger
+) : BleTransport {
+    override fun startScan() {
+        logger.log(DetectionLogger.Level.INFO, "BLE scan started (SERVICE_UUID=${BleConstants.SERVICE_UUID})")
+    }
+
+    override fun stopScan() {
+        logger.log(DetectionLogger.Level.INFO, "BLE scan stopped")
+    }
+
+    override fun connect(macAddress: String) {
+        logger.log(DetectionLogger.Level.DEBUG, "Connecting to $macAddress")
+    }
+
+    override fun disconnect(macAddress: String) {
+        logger.log(DetectionLogger.Level.DEBUG, "Disconnecting $macAddress")
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Domain models
+// -----------------------------------------------------------------------------
 
 data class SensorReading(
     val sensorId: String,
     val timestamp: Long,
-    val value: Int,          // 0 or 1
+    val value: Int,
     val batteryLevel: Int,
     val rssi: Int
 )
@@ -77,264 +112,208 @@ data class SkimmingEvent(
     val violatedParityChecks: List<ParityCheck>,
     val affectedSensors: List<GridPosition>,
     val severity: SeverityLevel,
-    var status: EventStatus
+    val status: EventStatus
 )
 
 enum class SeverityLevel {
-    LOW, MEDIUM, HIGH, CRITICAL;
-    operator fun compareTo(other: SeverityLevel) = ordinal - other.ordinal
+    LOW, MEDIUM, HIGH, CRITICAL
 }
 
 enum class EventStatus {
     DETECTED, INVESTIGATING, CONFIRMED, FALSE_ALARM, RESOLVED
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// BLE デバイス管理
-// ─────────────────────────────────────────────────────────────────────────────
+data class DetectorStatistics(
+    val gridSize: String,
+    val registeredSensors: Int,
+    val activeSensors: Int,
+    val activeViolatedPlaquettes: Int,
+    val parityChecksPerformed: Long,
+    val totalViolationsDetected: Long,
+    val eventsGenerated: Int,
+    val latestSeverity: SeverityLevel
+)
 
-/** BLE デバイス1台の接続状態 */
+// -----------------------------------------------------------------------------
+// BLE device manager
+// -----------------------------------------------------------------------------
+
 data class BleDeviceInfo(
-    val macAddress: String,         // BLE MAC アドレス（デバイスID）
+    val macAddress: String,
     val deviceName: String,
-    val sensorId: String,           // グリッド上のセンサーID にマッピング
-    var connectionState: BleConnectionState = BleConnectionState.DISCONNECTED,
-    var lastRssi: Int = 0,
-    var lastSeenMs: Long = 0L
+    val sensorId: String,
+    val connectionState: BleConnectionState = BleConnectionState.DISCONNECTED,
+    val lastRssi: Int = 0,
+    val lastSeenMs: Long = 0L
 )
 
 enum class BleConnectionState {
     SCANNING,
     CONNECTING,
     CONNECTED,
-    SUBSCRIBING,   // Notification 有効化中
-    READY,         // データ受信可能
+    SUBSCRIBING,
+    READY,
     DISCONNECTED,
     ERROR
 }
 
-/**
- * BleDeviceManager
- *
- * Android の BluetoothLeScanner / BluetoothGatt を抽象化したマネージャー。
- * このファイルはJVMテスト可能なロジック層なので、
- * Android API 依存部分はインターフェース経由で差し込む設計にしている。
- */
 class BleDeviceManager(
     private val onReadingReceived: (SensorReading) -> Unit,
-    private val scope: CoroutineScope
+    parentScope: CoroutineScope,
+    private val transport: BleTransport = NoOpBleTransport(),
+    private val sensorMapping: Map<String, String> = emptyMap(),
+    private val gridWidth: Int = 4,
+    private val logger: DetectionLogger = NoOpLogger
 ) {
+    private val managerJob = SupervisorJob(parentScope.coroutineContext[Job])
+    private val managerScope = CoroutineScope(parentScope.coroutineContext + managerJob)
+
+    private val deviceLock = Any()
     private val devices = ConcurrentHashMap<String, BleDeviceInfo>()
+    private val reconnectJobs = ConcurrentHashMap<String, Job>()
 
-    // ─── スキャン ─────────────────────────────────────────────────────────────
+    @Volatile
+    private var isStopped = false
 
-    /**
-     * BLE スキャン開始（Android 実装では BluetoothLeScanner.startScan() を呼ぶ）
-     *
-     * Android 実装例:
-     * ```kotlin
-     * val scanner = bluetoothAdapter.bluetoothLeScanner
-     * val filter = ScanFilter.Builder()
-     *     .setServiceUuid(ParcelUuid(BleConstants.SERVICE_UUID))
-     *     .build()
-     * val settings = ScanSettings.Builder()
-     *     .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-     *     .build()
-     * scanner.startScan(listOf(filter), settings, scanCallback)
-     * ```
-     */
     fun startScan() {
-        println("🔍 BLE スキャン開始 (SERVICE_UUID=${BleConstants.SERVICE_UUID})")
-        // Android 実装: BluetoothLeScanner.startScan() をここで呼ぶ
+        if (isStopped) return
+        transport.startScan()
     }
 
     fun stopScan() {
-        println("⏹ BLE スキャン停止")
-        // Android 実装: BluetoothLeScanner.stopScan() をここで呼ぶ
+        transport.stopScan()
     }
 
-    // ─── デバイス発見コールバック（Android の ScanCallback から呼ばれる） ───────
-
-    /**
-     * Android 実装例 (Activity/Fragment で):
-     * ```kotlin
-     * private val scanCallback = object : ScanCallback() {
-     *     override fun onScanResult(callbackType: Int, result: ScanResult) {
-     *         bleDeviceManager.onDeviceFound(
-     *             macAddress = result.device.address,
-     *             deviceName = result.device.name ?: "Unknown",
-     *             rssi       = result.rssi
-     *         )
-     *     }
-     * }
-     * ```
-     */
     fun onDeviceFound(macAddress: String, deviceName: String, rssi: Int) {
+        if (isStopped) return
         if (rssi < BleConstants.RSSI_THRESHOLD) {
-            println("📡 [$macAddress] RSSI $rssi dBm — 弱すぎるためスキップ")
+            logger.log(DetectionLogger.Level.DEBUG, "Skipped weak device: rssi=$rssi")
             return
         }
-        if (devices.size >= BleConstants.MAX_CONNECTED_DEVICES) {
-            println("⚠️ 最大接続数 (${BleConstants.MAX_CONNECTED_DEVICES}) に達しています")
-            return
+
+        val shouldConnect: Boolean
+        val now = System.currentTimeMillis()
+
+        synchronized(deviceLock) {
+            val existing = devices[macAddress]
+            if (existing != null) {
+                devices[macAddress] = existing.copy(lastRssi = rssi, lastSeenMs = now)
+                shouldConnect = false
+            } else {
+                if (devices.size >= BleConstants.MAX_CONNECTED_DEVICES) {
+                    logger.log(DetectionLogger.Level.WARN, "Max connected devices reached (${BleConstants.MAX_CONNECTED_DEVICES})")
+                    return
+                }
+                val sensorId = sensorMapping[macAddress] ?: run {
+                    val idx = devices.size
+                    "S_${idx / gridWidth}_${idx % gridWidth}"
+                }
+                devices[macAddress] = BleDeviceInfo(
+                    macAddress = macAddress,
+                    deviceName = deviceName,
+                    sensorId = sensorId,
+                    connectionState = BleConnectionState.CONNECTING,
+                    lastRssi = rssi,
+                    lastSeenMs = now
+                )
+                logger.log(DetectionLogger.Level.INFO, "Discovered $deviceName -> $sensorId (rssi=$rssi)")
+                shouldConnect = true
+            }
         }
-        if (!devices.containsKey(macAddress)) {
-            // MAC → sensorId のマッピング（実運用では設定ファイル等から読む）
-            val idx      = devices.size
-            val sensorId = "S_${idx / 4}_${idx % 4}"
-            val info = BleDeviceInfo(
-                macAddress      = macAddress,
-                deviceName      = deviceName,
-                sensorId        = sensorId,
-                connectionState = BleConnectionState.CONNECTING,
-                lastRssi        = rssi,
-                lastSeenMs      = System.currentTimeMillis()
-            )
-            devices[macAddress] = info
-            println("✅ デバイス発見: $deviceName ($macAddress) → $sensorId  RSSI=$rssi")
-            connectToDevice(macAddress)
-        } else {
-            devices[macAddress]?.apply {
-                lastRssi   = rssi
-                lastSeenMs = System.currentTimeMillis()
+
+        if (shouldConnect) {
+            transport.connect(macAddress)
+        }
+    }
+
+    fun onConnected(macAddress: String) {
+        reconnectJobs.remove(macAddress)?.cancel()
+        devices.computeIfPresent(macAddress) { _, info ->
+            info.copy(connectionState = BleConnectionState.CONNECTED)
+        }
+        logger.log(DetectionLogger.Level.INFO, "Connected: $macAddress")
+    }
+
+    fun onSubscribing(macAddress: String) {
+        devices.computeIfPresent(macAddress) { _, info ->
+            info.copy(connectionState = BleConnectionState.SUBSCRIBING)
+        }
+    }
+
+    fun onSubscribed(macAddress: String) {
+        reconnectJobs.remove(macAddress)?.cancel()
+        devices.computeIfPresent(macAddress) { _, info ->
+            info.copy(connectionState = BleConnectionState.READY)
+        }
+        logger.log(DetectionLogger.Level.INFO, "Subscribed: $macAddress")
+    }
+
+    fun onDisconnected(macAddress: String) {
+        devices.computeIfPresent(macAddress) { _, info ->
+            info.copy(connectionState = BleConnectionState.DISCONNECTED)
+        }
+        if (isStopped) return
+
+        logger.log(DetectionLogger.Level.WARN, "Disconnected: $macAddress; scheduling reconnect")
+        reconnectJobs.remove(macAddress)?.cancel()
+        reconnectJobs[macAddress] = managerScope.launch {
+            delay(BleConstants.RECONNECT_DELAY_MS)
+            if (!isStopped) {
+                devices.computeIfPresent(macAddress) { _, info ->
+                    info.copy(connectionState = BleConnectionState.CONNECTING)
+                }
+                transport.connect(macAddress)
             }
         }
     }
 
-    // ─── 接続 ─────────────────────────────────────────────────────────────────
-
-    /**
-     * GATT 接続（Android 実装では device.connectGatt() を呼ぶ）
-     *
-     * Android 実装例:
-     * ```kotlin
-     * val gatt = device.connectGatt(context, false, gattCallback, TRANSPORT_LE)
-     * ```
-     */
-    private fun connectToDevice(macAddress: String) {
-        println("🔗 接続中: $macAddress")
-        // Android 実装: BluetoothDevice.connectGatt() をここで呼ぶ
-    }
-
-    /**
-     * Android GATT コールバック実装例:
-     * ```kotlin
-     * private val gattCallback = object : BluetoothGattCallback() {
-     *
-     *     override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-     *         when (newState) {
-     *             BluetoothProfile.STATE_CONNECTED    -> {
-     *                 bleDeviceManager.onConnected(gatt.device.address)
-     *                 gatt.discoverServices()
-     *             }
-     *             BluetoothProfile.STATE_DISCONNECTED -> {
-     *                 bleDeviceManager.onDisconnected(gatt.device.address)
-     *             }
-     *         }
-     *     }
-     *
-     *     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-     *         if (status == BluetoothGatt.GATT_SUCCESS) {
-     *             val char = gatt
-     *                 .getService(BleConstants.SERVICE_UUID)
-     *                 ?.getCharacteristic(BleConstants.CHAR_SENSOR_UUID)
-     *             char?.let {
-     *                 gatt.setCharacteristicNotification(it, true)
-     *                 val descriptor = it.getDescriptor(BleConstants.DESCRIPTOR_CCC_UUID)
-     *                 descriptor.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-     *                 gatt.writeDescriptor(descriptor)
-     *                 bleDeviceManager.onSubscribed(gatt.device.address)
-     *             }
-     *         }
-     *     }
-     *
-     *     // Notification で値が来るたびに呼ばれる
-     *     override fun onCharacteristicChanged(
-     *         gatt: BluetoothGatt,
-     *         characteristic: BluetoothGattCharacteristic
-     *     ) {
-     *         if (characteristic.uuid == BleConstants.CHAR_SENSOR_UUID) {
-     *             bleDeviceManager.onRawDataReceived(
-     *                 macAddress = gatt.device.address,
-     *                 raw        = characteristic.value,
-     *                 rssi       = /* 最後に取得した RSSI */ cachedRssi
-     *             )
-     *         }
-     *     }
-     * }
-     * ```
-     */
-    fun onConnected(macAddress: String) {
-        devices[macAddress]?.connectionState = BleConnectionState.CONNECTED
-        println("🟢 接続完了: $macAddress → サービス探索中...")
-        // Android 実装: ここで gatt.discoverServices() → onServicesDiscovered → Notification 登録
-    }
-
-    fun onSubscribed(macAddress: String) {
-        devices[macAddress]?.connectionState = BleConnectionState.READY
-        println("🔔 Notification 登録完了: $macAddress")
-    }
-
-    fun onDisconnected(macAddress: String) {
-        devices[macAddress]?.connectionState = BleConnectionState.DISCONNECTED
-        println("🔴 切断: $macAddress — ${BleConstants.RECONNECT_DELAY_MS}ms後に再接続")
-        scope.launch {
-            delay(BleConstants.RECONNECT_DELAY_MS)
-            connectToDevice(macAddress)
+    fun onError(macAddress: String) {
+        devices.computeIfPresent(macAddress) { _, info ->
+            info.copy(connectionState = BleConnectionState.ERROR)
         }
     }
 
-    // ─── データ受信 ───────────────────────────────────────────────────────────
-
-    /**
-     * GATT Notification から生バイト列を受け取って SensorReading に変換する。
-     *
-     * バイト列プロトコル（独自定義、4バイト固定長）:
-     *   Byte[0] : センサー値     (0x00 or 0x01)
-     *   Byte[1] : バッテリー残量  (0–100)
-     *   Byte[2] : フラグ         (将来拡張用)
-     *   Byte[3] : チェックサム   (Byte[0] XOR Byte[1] XOR Byte[2])
-     */
     fun onRawDataReceived(macAddress: String, raw: ByteArray, rssi: Int) {
         val info = devices[macAddress] ?: return
 
         if (raw.size < 4) {
-            println("⚠️ [$macAddress] パケット短すぎ: ${raw.size} bytes")
+            logger.log(DetectionLogger.Level.WARN, "Packet too short from ${info.sensorId}: ${raw.size} bytes")
             return
         }
 
-        // チェックサム検証
         val expected = (raw[0].toInt() xor raw[1].toInt() xor raw[2].toInt()) and 0xFF
-        val actual   = raw[3].toInt() and 0xFF
+        val actual = raw[3].toInt() and 0xFF
         if (expected != actual) {
-            println("⚠️ [$macAddress] チェックサム不一致 (expected=$expected actual=$actual)")
+            logger.log(DetectionLogger.Level.WARN, "Checksum mismatch from ${info.sensorId}: expected=$expected actual=$actual")
             return
         }
 
+        val now = System.currentTimeMillis()
         val reading = SensorReading(
-            sensorId     = info.sensorId,
-            timestamp    = System.currentTimeMillis(),
-            value        = raw[0].toInt() and 0x01,
-            batteryLevel = raw[1].toInt() and 0xFF,
-            rssi         = rssi
+            sensorId = info.sensorId,
+            timestamp = now,
+            value = raw[0].toInt() and 0x01,
+            batteryLevel = (raw[1].toInt() and 0xFF).coerceIn(0, 100),
+            rssi = rssi
         )
 
-        info.lastRssi        = rssi
-        info.lastSeenMs      = System.currentTimeMillis()
-        info.connectionState = BleConnectionState.READY
+        devices.computeIfPresent(macAddress) { _, current ->
+            current.copy(
+                lastRssi = rssi,
+                lastSeenMs = now,
+                connectionState = BleConnectionState.READY
+            )
+        }
 
         onReadingReceived(reading)
     }
 
-    // ─── テスト用ヘルパー ─────────────────────────────────────────────────────
-
-    /** テスト用: 仮想デバイスからのデータ受信をシミュレート */
     fun simulateReading(macAddress: String, value: Int, battery: Int = 90, rssi: Int = -50) {
         val checksum = (value xor battery xor 0x00) and 0xFF
         onRawDataReceived(
             macAddress = macAddress,
-            raw        = byteArrayOf(value.toByte(), battery.toByte(), 0x00, checksum.toByte()),
-            rssi       = rssi
+            raw = byteArrayOf(value.toByte(), battery.toByte(), 0x00, checksum.toByte()),
+            rssi = rssi
         )
     }
 
@@ -342,140 +321,196 @@ class BleDeviceManager(
         devices.values.filter { it.connectionState == BleConnectionState.READY }
 
     fun getAllDevices(): List<BleDeviceInfo> = devices.values.toList()
+
+    fun shutdown() {
+        isStopped = true
+        transport.stopScan()
+        reconnectJobs.values.forEach { it.cancel() }
+        reconnectJobs.clear()
+        devices.keys.forEach { transport.disconnect(it) }
+        managerJob.cancel()
+    }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 検出エンジン（トーリックコード）
-// ─────────────────────────────────────────────────────────────────────────────
+// -----------------------------------------------------------------------------
+// Toric-code skimming detector
+// -----------------------------------------------------------------------------
 
 class ToricCodeSkimmingDetector(
     private val gridWidth: Int,
     private val gridHeight: Int,
-    private val detectionWindowMs: Long = 5_000L,
-    private val historyMaxSize: Int = 1_000
+    private val historyMaxSize: Int = 1_000,
+    private val logger: DetectionLogger = NoOpLogger
 ) {
-    private val sensorGrid: Array<Array<SensorNode?>> =
-        Array(gridWidth) { Array(gridHeight) { null } }
+    private val sensorNodes = ConcurrentHashMap<GridPosition, SensorNode>()
+    private val sensorIndex = ConcurrentHashMap<String, GridPosition>()
 
-    private val sensorIndex       = ConcurrentHashMap<String, GridPosition>()
-    private val parityCheckHistory = CopyOnWriteArrayList<ParityCheck>()
-    private val eventList          = CopyOnWriteArrayList<SkimmingEvent>()
+    // Single-consumer state (accessed only from processingScope)
+    private val parityCheckHistory = ArrayDeque<ParityCheck>(historyMaxSize)
+    private val activeViolations = LinkedHashMap<GridPosition, ParityCheck>()
+    private val eventList = mutableListOf<SkimmingEvent>()
+    private var parityChecksPerformed = 0L
+    private var totalViolationsDetected = 0L
 
-    private val _eventFlow    = MutableSharedFlow<SkimmingEvent>(extraBufferCapacity = 64)
+    private val _eventFlow = MutableSharedFlow<SkimmingEvent>(extraBufferCapacity = 64)
     val eventFlow: SharedFlow<SkimmingEvent> = _eventFlow.asSharedFlow()
 
-    private val readingChannel  = Channel<SensorReading>(capacity = Channel.BUFFERED)
+    private val _stats = MutableStateFlow(buildStatsSnapshot())
+    val stats: StateFlow<DetectorStatistics> = _stats.asStateFlow()
+
+    private val readingChannel = Channel<SensorReading>(capacity = Channel.UNLIMITED)
     private val processingScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     init {
         processingScope.launch {
-            for (reading in readingChannel) processReading(reading)
+            for (reading in readingChannel) {
+                processReading(reading)
+            }
         }
     }
 
     fun registerSensor(sensorId: String, position: GridPosition) {
-        val (x, y) = position
-        require(x in 0 until gridWidth && y in 0 until gridHeight)
-        sensorGrid[x][y] = SensorNode(position, sensorId,
-            neighbors = calculateNeighbors(position))
+        require(position.x in 0 until gridWidth && position.y in 0 until gridHeight) {
+            "Position out of bounds: $position"
+        }
+        sensorNodes[position] = SensorNode(
+            position = position,
+            sensorId = sensorId,
+            neighbors = calculateNeighbors(position)
+        )
         sensorIndex[sensorId] = position
+        _stats.value = buildStatsSnapshot()
     }
 
-    private fun calculateNeighbors(pos: GridPosition) = buildList {
-        for (dx in -1..1) for (dy in -1..1) {
-            if (dx == 0 && dy == 0) continue
-            add(GridPosition((pos.x + dx + gridWidth) % gridWidth,
-                             (pos.y + dy + gridHeight) % gridHeight))
+    private fun calculateNeighbors(pos: GridPosition): List<GridPosition> = buildList {
+        for (dx in -1..1) {
+            for (dy in -1..1) {
+                if (dx == 0 && dy == 0) continue
+                add(
+                    GridPosition(
+                        x = (pos.x + dx + gridWidth) % gridWidth,
+                        y = (pos.y + dy + gridHeight) % gridHeight
+                    )
+                )
+            }
         }
     }
 
     fun updateSensorReading(reading: SensorReading) {
-        processingScope.launch { readingChannel.send(reading) }
+        readingChannel.trySend(reading)
     }
 
     private fun processReading(reading: SensorReading) {
         val pos = sensorIndex[reading.sensorId] ?: return
-        sensorGrid[pos.x][pos.y]?.lastReading = reading
-        checkSurroundingParity(pos)
-    }
+        val node = sensorNodes[pos] ?: return
+        node.lastReading = reading
 
-    private fun checkSurroundingParity(pos: GridPosition) {
-        for (dx in 0..1) for (dy in 0..1) {
-            checkParityAt(
-                (pos.x - dx + gridWidth)  % gridWidth,
-                (pos.y - dy + gridHeight) % gridHeight
-            )
+        val newViolationDetected = checkSurroundingParity(pos)
+        if (newViolationDetected) {
+            emitSkimmingEvent()
         }
+        _stats.value = buildStatsSnapshot()
     }
 
-    private fun checkParityAt(ox: Int, oy: Int) {
+    private fun checkSurroundingParity(pos: GridPosition): Boolean {
+        var anyViolated = false
+        for (dx in 0..1) {
+            for (dy in 0..1) {
+                val ox = (pos.x - dx + gridWidth) % gridWidth
+                val oy = (pos.y - dy + gridHeight) % gridHeight
+                if (checkParityAt(ox, oy)) {
+                    anyViolated = true
+                }
+            }
+        }
+        return anyViolated
+    }
+
+    private fun checkParityAt(ox: Int, oy: Int): Boolean {
+        val origin = GridPosition(ox, oy)
         val corners = listOf(
-            GridPosition( ox            % gridWidth,  oy            % gridHeight),
-            GridPosition((ox + 1)       % gridWidth,  oy            % gridHeight),
-            GridPosition( ox            % gridWidth, (oy + 1)       % gridHeight),
-            GridPosition((ox + 1)       % gridWidth, (oy + 1)       % gridHeight)
+            origin,
+            GridPosition((ox + 1) % gridWidth, oy),
+            GridPosition(ox, (oy + 1) % gridHeight),
+            GridPosition((ox + 1) % gridWidth, (oy + 1) % gridHeight)
         )
-        val nodes = corners.map { sensorGrid[it.x][it.y] }
-        if (nodes.any { it == null || !it.isActive || it.lastReading == null }) return
+        val nodes = corners.map { sensorNodes[it] }
+        if (nodes.any { it == null || !it.isActive || it.lastReading == null }) {
+            return false
+        }
 
-        val xor   = nodes.fold(0) { acc, n -> acc xor n!!.lastReading!!.value }
+        val xor = nodes.fold(0) { acc, n -> acc xor n!!.lastReading!!.value }
         val check = ParityCheck(
-            topLeft = corners[0], topRight    = corners[1],
-            bottomLeft = corners[2], bottomRight = corners[3],
+            topLeft = corners[0],
+            topRight = corners[1],
+            bottomLeft = corners[2],
+            bottomRight = corners[3],
             actualParity = xor,
-            isViolated   = xor != 0
+            isViolated = xor != 0
         )
 
-        if (parityCheckHistory.size >= historyMaxSize) parityCheckHistory.removeAt(0)
-        parityCheckHistory.add(check)
-        if (check.isViolated) analyzeViolation(check)
+        parityChecksPerformed++
+        if (parityCheckHistory.size >= historyMaxSize) {
+            parityCheckHistory.removeFirst()
+        }
+        parityCheckHistory.addLast(check)
+
+        return if (check.isViolated) {
+            totalViolationsDetected++
+            activeViolations[origin] = check
+            true
+        } else {
+            activeViolations.remove(origin)
+            false
+        }
     }
 
-    private fun analyzeViolation(triggerCheck: ParityCheck) {
-        val now    = System.currentTimeMillis()
-        val recent = parityCheckHistory.filter {
-            it.isViolated && (now - it.timestamp) < detectionWindowMs
-        }
-        val positions = recent
+    private fun emitSkimmingEvent() {
+        val now = System.currentTimeMillis()
+        val currentViolations = activeViolations.values.toList()
+        val positions = currentViolations
             .flatMap { listOf(it.topLeft, it.topRight, it.bottomLeft, it.bottomRight) }
             .distinct()
 
+        val totalPlaquettes = gridWidth * gridHeight
         val severity = when {
-            positions.size > gridWidth * gridHeight / 4 -> SeverityLevel.CRITICAL
-            positions.size > 5 -> SeverityLevel.HIGH
-            positions.size > 2 -> SeverityLevel.MEDIUM
-            else               -> SeverityLevel.LOW
+            currentViolations.size >= totalPlaquettes / 2 -> SeverityLevel.CRITICAL
+            currentViolations.size >= 5 -> SeverityLevel.HIGH
+            currentViolations.size >= 2 -> SeverityLevel.MEDIUM
+            else -> SeverityLevel.LOW
         }
 
         val event = SkimmingEvent(
-            eventId              = "SKIM_${UUID.randomUUID()}",
-            detectedAt           = now,
-            violatedParityChecks = recent,
-            affectedSensors      = positions,
-            severity             = severity,
-            status               = EventStatus.DETECTED
+            eventId = "SKIM_${UUID.randomUUID()}",
+            detectedAt = now,
+            violatedParityChecks = currentViolations,
+            affectedSensors = positions,
+            severity = severity,
+            status = EventStatus.DETECTED
         )
         eventList.add(event)
-        if (severity >= SeverityLevel.MEDIUM) triggerAlert(event)
-        processingScope.launch { _eventFlow.emit(event) }
+
+        if (severity >= SeverityLevel.MEDIUM) {
+            logger.log(
+                DetectionLogger.Level.WARN,
+                "Skimming detected: severity=${event.severity}, plaquettes=${currentViolations.size}, sensors=${positions.size}"
+            )
+        }
+        _eventFlow.tryEmit(event)
     }
 
-    private fun triggerAlert(event: SkimmingEvent) {
-        println("⚠️  [ALERT] スキミング検出!")
-        println("    Severity : ${event.severity}")
-        println("    Sensors  : ${event.affectedSensors}")
-        println("    Checks   : ${event.violatedParityChecks.size} violations in window")
-    }
-
-    fun getStatistics() = mapOf(
-        "gridSize"              to "${gridWidth}x${gridHeight}",
-        "registeredSensors"     to sensorGrid.flatten().count { it != null },
-        "activeSensors"         to sensorGrid.flatten().count { it?.isActive == true },
-        "parityChecksPerformed" to parityCheckHistory.size,
-        "violationsDetected"    to parityCheckHistory.count { it.isViolated },
-        "eventsGenerated"       to eventList.size,
-        "latestSeverity"        to (eventList.lastOrNull()?.severity ?: SeverityLevel.LOW)
+    private fun buildStatsSnapshot(): DetectorStatistics = DetectorStatistics(
+        gridSize = "${gridWidth}x${gridHeight}",
+        registeredSensors = sensorNodes.size,
+        activeSensors = sensorNodes.values.count { it.isActive },
+        activeViolatedPlaquettes = activeViolations.size,
+        parityChecksPerformed = parityChecksPerformed,
+        totalViolationsDetected = totalViolationsDetected,
+        eventsGenerated = eventList.size,
+        latestSeverity = eventList.lastOrNull()?.severity ?: SeverityLevel.LOW
     )
+
+    fun getStatistics(): DetectorStatistics = _stats.value
 
     fun shutdown() {
         readingChannel.close()
@@ -483,88 +518,75 @@ class ToricCodeSkimmingDetector(
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// エントリーポイント
-// ─────────────────────────────────────────────────────────────────────────────
+// -----------------------------------------------------------------------------
+// Simulation entry point (move to src/test/ as JUnit tests for Android builds)
+// -----------------------------------------------------------------------------
 
 fun main(): Unit = runBlocking {
-    println("=== ToricCode Skimming Detector (BLE版) 起動 ===\n")
+    val stdoutLogger = DetectionLogger { level, msg -> println("[$level] $msg") }
 
     val detector = ToricCodeSkimmingDetector(
-        gridWidth         = 4,
-        gridHeight        = 4,
-        detectionWindowMs = 3_000L
+        gridWidth = 4,
+        gridHeight = 4,
+        logger = stdoutLogger
     )
 
-    // イベント非同期受信
     val eventJob = launch {
         detector.eventFlow.collect { event ->
-            println("\n🔔 [Event] ${event.severity} — ${event.affectedSensors.size} sensors affected\n")
+            println("[Event] ${event.severity} - ${event.violatedParityChecks.size} plaquettes, ${event.affectedSensors.size} sensors")
         }
     }
 
-    // センサー登録 (4×4 = 16台)
-    for (x in 0 until 4) for (y in 0 until 4) {
-        detector.registerSensor("S_${x}_${y}", GridPosition(x, y))
+    val macToSensor = mutableMapOf<String, String>()
+    for (x in 0 until 4) {
+        for (y in 0 until 4) {
+            val idx = x * 4 + y
+            val mac = "AA:BB:CC:DD:EE:%02X".format(idx)
+            val sensorId = "S_${x}_${y}"
+            macToSensor[mac] = sensorId
+            detector.registerSensor(sensorId, GridPosition(x, y))
+        }
     }
-    println("✅ 16センサー登録完了\n")
 
-    // BleDeviceManager 初期化
     val bleManager = BleDeviceManager(
         onReadingReceived = { reading -> detector.updateSensorReading(reading) },
-        scope             = this
+        parentScope = this,
+        transport = NoOpBleTransport(stdoutLogger),
+        sensorMapping = macToSensor,
+        logger = stdoutLogger
     )
 
-    // ─── BLE スキャン & デバイス発見シミュレーション ──────────────────────────
     bleManager.startScan()
-    println("--- BLEデバイス発見シミュレーション ---")
     for (i in 0 until 16) {
         val mac = "AA:BB:CC:DD:EE:%02X".format(i)
         bleManager.onDeviceFound(mac, "SkimSensor_$i", rssi = -45 - i)
         bleManager.onConnected(mac)
-        bleManager.onSubscribed(mac)  // Notification 登録完了
+        bleManager.onSubscribed(mac)
     }
-    delay(100)
 
-    // ─── Test 1: 正常系 ────────────────────────────────────────────────────────
-    println("\n--- [Test 1] 正常系（パリティ一致）---")
+    // Test 1: Normal parity
     for (i in 0 until 16) {
-        bleManager.simulateReading("AA:BB:CC:DD:EE:%02X".format(i),
-            value = 1, battery = 90, rssi = -50)
+        bleManager.simulateReading("AA:BB:CC:DD:EE:%02X".format(i), value = 1, battery = 90, rssi = -50)
     }
-    delay(300)
-    println(detector.getStatistics())
+    delay(200)
+    println("After Test 1: ${detector.getStatistics()}")
 
-    // ─── Test 2: 異常系（スキミングデバイスがセンサー値を反転）──────────────────
-    println("\n--- [Test 2] 異常系（スキミングデバイスがBLE信号を改ざん）---")
-    bleManager.simulateReading("AA:BB:CC:DD:EE:00", value = 0, battery = 85, rssi = -75)
-    delay(100)
-    for (mac in listOf("AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:04", "AA:BB:CC:DD:EE:06")) {
-        bleManager.simulateReading(mac, value = 0, battery = 80, rssi = -78)
+    // Test 2: Tampered readings
+    for (mac in listOf("AA:BB:CC:DD:EE:00", "AA:BB:CC:DD:EE:02", "AA:BB:CC:DD:EE:04", "AA:BB:CC:DD:EE:06")) {
+        bleManager.simulateReading(mac, value = 0, battery = 80, rssi = -75)
         delay(50)
     }
-    delay(300)
-    println(detector.getStatistics())
+    delay(200)
+    println("After Test 2: ${detector.getStatistics()}")
 
-    // ─── Test 3: RSSI 閾値フィルタ ─────────────────────────────────────────────
-    println("\n--- [Test 3] RSSI 閾値以下のデバイスは無視 ---")
+    // Test 3: Weak RSSI ignored
     bleManager.onDeviceFound("FF:FF:FF:FF:FF:FF", "WeakDevice", rssi = -95)
 
-    // ─── Test 4: 切断 & 再接続（ログ確認） ─────────────────────────────────────
-    println("\n--- [Test 4] 切断シミュレーション ---")
+    // Test 4: Disconnect and clean shutdown (no 3s hang)
     bleManager.onDisconnected("AA:BB:CC:DD:EE:00")
-
-    // ─── 接続デバイス一覧 ─────────────────────────────────────────────────────
-    println("\n--- 接続デバイス一覧 ---")
-    bleManager.getAllDevices().sortedBy { it.sensorId }.forEach { d ->
-        println("  ${d.sensorId}  ${d.macAddress}  RSSI=${d.lastRssi}  ${d.connectionState}")
-    }
-
-    // ─── 最終統計 ─────────────────────────────────────────────────────────────
-    println("\n=== 最終統計 ===")
-    detector.getStatistics().forEach { (k, v) -> println("  $k: $v") }
+    bleManager.shutdown()
 
     eventJob.cancel()
     detector.shutdown()
-    println("\n=== シャットダウン完了 ===")
+    println("Final stats: ${detector.getStatistics()}")
 }
