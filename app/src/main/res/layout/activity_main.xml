@@ -2,6 +2,7 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:fitsSystemWindows="true"
     android:orientation="vertical"
     android:padding="16dp">
 
@@ -9,36 +10,40 @@
         android:id="@+id/runDemoButton"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Run Detector Demo" />
+        android:text="@string/btn_run_detector_demo" />
 
     <Button
         android:id="@+id/runQDeformedDemoButton"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
-        android:text="Run Q-Deformed Demo" />
+        android:text="@string/btn_run_q_deformed_demo" />
 
     <Button
         android:id="@+id/scanRealBleButton"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="16dp"
-        android:text="▶ BLE スキャン開始"
-        android:backgroundTint="@android:color/holo_green_dark" />
+        android:backgroundTint="@android:color/holo_green_dark"
+        android:text="@string/btn_start_ble_scan"
+        android:textColor="@android:color/white" />
 
     <ScrollView
+        android:id="@+id/logScrollView"
         android:layout_width="match_parent"
         android:layout_height="0dp"
+        android:layout_marginTop="12dp"
         android:layout_weight="1"
-        android:layout_marginTop="12dp">
+        android:fillViewport="true">
 
         <TextView
             android:id="@+id/logText"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:text="@string/log_ready"
             android:textAppearance="?attr/textAppearanceBodySmall"
-            android:typeface="monospace"
-            android:text="Ready" />
+            android:textIsSelectable="true"
+            android:typeface="monospace" />
     </ScrollView>
 
 </LinearLayout>
