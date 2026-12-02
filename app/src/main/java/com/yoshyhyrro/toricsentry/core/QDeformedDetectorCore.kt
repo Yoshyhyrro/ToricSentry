@@ -1,12 +1,13 @@
 package com.yoshyhyrro.toricsentry.core
 
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
-import java.util.concurrent.ConcurrentHashMap
 
 data class Complex(val re: Double, val im: Double) {
     operator fun plus(other: Complex) = Complex(re + other.re, im + other.im)
@@ -37,6 +38,12 @@ class QPauliOperator(private val q: Complex) {
     fun measureX(phaseDelta: Double): Complex {
         return Complex.fromPolar(1.0, phaseDelta)
     }
+
+    fun measureTwisted(rssiDelta: Double, phaseDelta: Double, cornerIndex: Int): Complex {
+        val baseAngle = (rssiDelta * PI / 20.0) + phaseDelta
+        val weight = 1.0 + cornerIndex * q.angle()
+        return Complex.fromPolar(q.abs(), baseAngle * weight)
+    }
 }
 
 data class HybridReading(
@@ -57,20 +64,38 @@ class QToricDetector(
     private val width: Int,
     private val height: Int,
     private val qFactor: Complex = Complex.fromPolar(1.0, PI / 18.0),
+    private val baselineRssi: Double = -50.0,
+    private val violationThreshold: Double = 0.5,
     private val logger: (String) -> Unit = {}
 ) {
+    private val gridLock = Any()
     private val grid = Array(width) { Array<HybridReading?>(height) { null } }
     private val sensorMap = ConcurrentHashMap<String, Pair<Int, Int>>()
     private val op = QPauliOperator(qFactor)
 
     fun register(id: String, x: Int, y: Int) {
+        require(x in 0 until width && y in 0 until height) {
+            "Coordinates out of bounds: ($x, $y)"
+        }
         sensorMap[id] = x to y
     }
 
     fun update(reading: HybridReading) {
         val position = sensorMap[reading.sensorId] ?: return
-        grid[position.first][position.second] = reading
-        evaluatePlaquette(position.first, position.second)
+        synchronized(gridLock) {
+            grid[position.first][position.second] = reading
+            evaluateSurroundingPlaquettes(position.first, position.second)
+        }
+    }
+
+    private fun evaluateSurroundingPlaquettes(px: Int, py: Int) {
+        for (dx in 0..1) {
+            for (dy in 0..1) {
+                val ox = (px - dx + width) % width
+                val oy = (py - dy + height) % height
+                evaluatePlaquette(ox, oy)
+            }
+        }
     }
 
     private fun evaluatePlaquette(x: Int, y: Int) {
@@ -86,12 +111,13 @@ class QToricDetector(
         }
 
         var totalSyndrome = Complex.ONE
-
         nodes.forEachIndexed { index, reading ->
             val sample = requireNotNull(reading)
-            val z = op.measureZ(sample.rssi + 50.0)
-            val xOperator = op.measureX(sample.csiPhase)
-            val twistedNode = z * xOperator * Complex.fromPolar(1.0, index * qFactor.angle())
+            val twistedNode = op.measureTwisted(
+                rssiDelta = sample.rssi - baselineRssi,
+                phaseDelta = sample.csiPhase,
+                cornerIndex = index
+            )
             totalSyndrome *= twistedNode
         }
 
@@ -100,14 +126,13 @@ class QToricDetector(
             pos = x to y,
             syndrome = totalSyndrome,
             deviation = deviation,
-            isViolated = deviation > 0.5
+            isViolated = deviation > violationThreshold
         )
 
         if (check.isViolated) {
-            logger(
-                "[Q-Anomaly] Plaquette(${check.pos.first}, ${check.pos.second}) deviation=" +
-                    "${"%.3f".format(check.deviation)} phase=${"%.2f".format(check.syndrome.angle() * 180 / PI)}deg"
-            )
+            val devText = String.format(Locale.US, "%.3f", check.deviation)
+            val degText = String.format(Locale.US, "%.2f", check.syndrome.angle() * 180.0 / PI)
+            logger("[Q-Anomaly] Plaquette(${check.pos.first}, ${check.pos.second}) deviation=$devText phase=${degText}deg")
         }
     }
 
