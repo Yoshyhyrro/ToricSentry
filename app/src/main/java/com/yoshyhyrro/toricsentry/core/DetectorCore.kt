@@ -4,18 +4,17 @@ import com.yoshyhyrro.toricsentry.filter.DeviceFilter
 import com.yoshyhyrro.toricsentry.sensor.BleScanner
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.CopyOnWriteArrayList
 
 object BleConstants {
     val SERVICE_UUID: UUID = UUID.fromString("0000FFF0-0000-1000-8000-00805F9B34FB")
@@ -86,9 +85,9 @@ data class BleDeviceInfo(
     val macAddress: String,
     val deviceName: String,
     val sensorId: String,
-    var connectionState: BleConnectionState = BleConnectionState.DISCONNECTED,
-    var lastRssi: Int = 0,
-    var lastSeenMs: Long = 0L
+    @Volatile var connectionState: BleConnectionState = BleConnectionState.DISCONNECTED,
+    @Volatile var lastRssi: Int = 0,
+    @Volatile var lastSeenMs: Long = 0L
 )
 
 enum class BleConnectionState {
@@ -106,7 +105,9 @@ class BleDeviceManager(
     private val scope: CoroutineScope,
     private val logger: (String) -> Unit = {}
 ) {
+    private val deviceLock = Any()
     private val devices = ConcurrentHashMap<String, BleDeviceInfo>()
+    private val reconnectJobs = ConcurrentHashMap<String, Job>()
 
     fun startScan() {
         logger("BLE scan start: ${BleConstants.SERVICE_UUID}")
@@ -121,29 +122,36 @@ class BleDeviceManager(
             logger("[$macAddress] Skip weak RSSI: $rssi")
             return
         }
-        if (devices.size >= BleConstants.MAX_CONNECTED_DEVICES) {
-            logger("Max connected devices reached: ${BleConstants.MAX_CONNECTED_DEVICES}")
-            return
-        }
-        if (!devices.containsKey(macAddress)) {
-            val idx = devices.size
-            val sensorId = "S_${idx / 4}_${idx % 4}"
-            val info = BleDeviceInfo(
-                macAddress = macAddress,
-                deviceName = deviceName,
-                sensorId = sensorId,
-                connectionState = BleConnectionState.CONNECTING,
-                lastRssi = rssi,
-                lastSeenMs = System.currentTimeMillis()
-            )
-            devices[macAddress] = info
-            logger("Found: $deviceName ($macAddress) -> $sensorId RSSI=$rssi")
-            connectToDevice(macAddress)
-        } else {
-            devices[macAddress]?.apply {
-                lastRssi = rssi
-                lastSeenMs = System.currentTimeMillis()
+
+        val shouldConnect: Boolean
+        synchronized(deviceLock) {
+            val existing = devices[macAddress]
+            if (existing != null) {
+                existing.lastRssi = rssi
+                existing.lastSeenMs = System.currentTimeMillis()
+                shouldConnect = false
+            } else {
+                if (devices.size >= BleConstants.MAX_CONNECTED_DEVICES) {
+                    logger("Max connected devices reached: ${BleConstants.MAX_CONNECTED_DEVICES}")
+                    return
+                }
+                val idx = devices.size
+                val sensorId = "S_${idx / 4}_${idx % 4}"
+                devices[macAddress] = BleDeviceInfo(
+                    macAddress = macAddress,
+                    deviceName = deviceName,
+                    sensorId = sensorId,
+                    connectionState = BleConnectionState.CONNECTING,
+                    lastRssi = rssi,
+                    lastSeenMs = System.currentTimeMillis()
+                )
+                logger("Found: $deviceName ($macAddress) -> $sensorId RSSI=$rssi")
+                shouldConnect = true
             }
+        }
+
+        if (shouldConnect) {
+            connectToDevice(macAddress)
         }
     }
 
@@ -152,11 +160,13 @@ class BleDeviceManager(
     }
 
     fun onConnected(macAddress: String) {
+        reconnectJobs.remove(macAddress)?.cancel()
         devices[macAddress]?.connectionState = BleConnectionState.CONNECTED
         logger("Connected: $macAddress")
     }
 
     fun onSubscribed(macAddress: String) {
+        reconnectJobs.remove(macAddress)?.cancel()
         devices[macAddress]?.connectionState = BleConnectionState.READY
         logger("Notification subscribed: $macAddress")
     }
@@ -164,7 +174,8 @@ class BleDeviceManager(
     fun onDisconnected(macAddress: String) {
         devices[macAddress]?.connectionState = BleConnectionState.DISCONNECTED
         logger("Disconnected: $macAddress. Reconnect in ${BleConstants.RECONNECT_DELAY_MS}ms")
-        scope.launch {
+        reconnectJobs.remove(macAddress)?.cancel()
+        reconnectJobs[macAddress] = scope.launch {
             delay(BleConstants.RECONNECT_DELAY_MS)
             connectToDevice(macAddress)
         }
@@ -189,7 +200,7 @@ class BleDeviceManager(
             sensorId = info.sensorId,
             timestamp = System.currentTimeMillis(),
             value = raw[0].toInt() and 0x01,
-            batteryLevel = raw[1].toInt() and 0xFF,
+            batteryLevel = (raw[1].toInt() and 0xFF).coerceIn(0, 100),
             rssi = rssi
         )
 
@@ -222,17 +233,23 @@ class ToricCodeSkimmingDetector(
     private val historyMaxSize: Int = 1_000,
     private val logger: (String) -> Unit = {}
 ) {
-    private val sensorGrid: Array<Array<SensorNode?>> =
-        Array(gridWidth) { Array(gridHeight) { null } }
-
+    private val sensorNodes = ConcurrentHashMap<GridPosition, SensorNode>()
     private val sensorIndex = ConcurrentHashMap<String, GridPosition>()
-    private val parityCheckHistory = CopyOnWriteArrayList<ParityCheck>()
-    private val eventList = CopyOnWriteArrayList<SkimmingEvent>()
+
+    // Single-consumer state (accessed only inside processingScope)
+    private val parityCheckHistory = ArrayDeque<ParityCheck>(historyMaxSize)
+    private val activeViolations = LinkedHashMap<GridPosition, ParityCheck>()
+    private val eventList = mutableListOf<SkimmingEvent>()
+    private var totalChecksPerformed = 0L
+    private var totalViolationsDetected = 0L
 
     private val _eventFlow = MutableSharedFlow<SkimmingEvent>(extraBufferCapacity = 64)
     val eventFlow: SharedFlow<SkimmingEvent> = _eventFlow.asSharedFlow()
 
-    private val readingChannel = Channel<SensorReading>(capacity = Channel.BUFFERED)
+    @Volatile
+    private var latestStats: Map<String, Any> = buildStatisticsMap()
+
+    private val readingChannel = Channel<SensorReading>(capacity = Channel.UNLIMITED)
     private val processingScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
 
     init {
@@ -245,17 +262,22 @@ class ToricCodeSkimmingDetector(
 
     fun registerSensor(sensorId: String, position: GridPosition) {
         val (x, y) = position
-        require(x in 0 until gridWidth && y in 0 until gridHeight)
-        sensorGrid[x][y] = SensorNode(position, sensorId, neighbors = calculateNeighbors(position))
+        require(x in 0 until gridWidth && y in 0 until gridHeight) {
+            "GridPosition out of bounds: $position"
+        }
+        sensorNodes[position] = SensorNode(
+            position = position,
+            sensorId = sensorId,
+            neighbors = calculateNeighbors(position)
+        )
         sensorIndex[sensorId] = position
+        latestStats = buildStatisticsMap()
     }
 
     private fun calculateNeighbors(pos: GridPosition): List<GridPosition> = buildList {
         for (dx in -1..1) {
             for (dy in -1..1) {
-                if (dx == 0 && dy == 0) {
-                    continue
-                }
+                if (dx == 0 && dy == 0) continue
                 add(
                     GridPosition(
                         (pos.x + dx + gridWidth) % gridWidth,
@@ -267,37 +289,47 @@ class ToricCodeSkimmingDetector(
     }
 
     fun updateSensorReading(reading: SensorReading) {
-        processingScope.launch { readingChannel.send(reading) }
+        readingChannel.trySend(reading)
     }
 
-    private fun processReading(reading: SensorReading) {
+    private suspend fun processReading(reading: SensorReading) {
         val pos = sensorIndex[reading.sensorId] ?: return
-        sensorGrid[pos.x][pos.y]?.lastReading = reading
-        checkSurroundingParity(pos)
+        val node = sensorNodes[pos] ?: return
+        node.lastReading = reading
+
+        val violatedNow = checkSurroundingParity(pos)
+        if (violatedNow) {
+            analyzeViolation()
+        }
+        latestStats = buildStatisticsMap()
     }
 
-    private fun checkSurroundingParity(pos: GridPosition) {
+    private fun checkSurroundingParity(pos: GridPosition): Boolean {
+        var anyViolated = false
         for (dx in 0..1) {
             for (dy in 0..1) {
-                checkParityAt(
-                    (pos.x - dx + gridWidth) % gridWidth,
-                    (pos.y - dy + gridHeight) % gridHeight
-                )
+                val ox = (pos.x - dx + gridWidth) % gridWidth
+                val oy = (pos.y - dy + gridHeight) % gridHeight
+                if (checkParityAt(ox, oy)) {
+                    anyViolated = true
+                }
             }
         }
+        return anyViolated
     }
 
-    private fun checkParityAt(ox: Int, oy: Int) {
+    private fun checkParityAt(ox: Int, oy: Int): Boolean {
+        val origin = GridPosition(ox, oy)
         val corners = listOf(
-            GridPosition(ox % gridWidth, oy % gridHeight),
-            GridPosition((ox + 1) % gridWidth, oy % gridHeight),
-            GridPosition(ox % gridWidth, (oy + 1) % gridHeight),
+            origin,
+            GridPosition((ox + 1) % gridWidth, oy),
+            GridPosition(ox, (oy + 1) % gridHeight),
             GridPosition((ox + 1) % gridWidth, (oy + 1) % gridHeight)
         )
 
-        val nodes = corners.map { sensorGrid[it.x][it.y] }
+        val nodes = corners.map { sensorNodes[it] }
         if (nodes.any { it == null || !it.isActive || it.lastReading == null }) {
-            return
+            return false
         }
 
         val xor = nodes.fold(0) { acc, node -> acc xor node!!.lastReading!!.value }
@@ -310,23 +342,28 @@ class ToricCodeSkimmingDetector(
             isViolated = xor != 0
         )
 
+        totalChecksPerformed++
         if (parityCheckHistory.size >= historyMaxSize) {
-            parityCheckHistory.removeAt(0)
+            parityCheckHistory.removeFirst()
         }
-        parityCheckHistory.add(check)
+        parityCheckHistory.addLast(check)
 
-        if (check.isViolated) {
-            analyzeViolation(check)
+        return if (check.isViolated) {
+            totalViolationsDetected++
+            activeViolations[origin] = check
+            true
+        } else {
+            activeViolations.remove(origin)
+            false
         }
     }
 
-    private fun analyzeViolation(triggerCheck: ParityCheck) {
+    private suspend fun analyzeViolation() {
         val now = System.currentTimeMillis()
-        val recent = parityCheckHistory.filter {
-            it.isViolated && (now - it.timestamp) < detectionWindowMs
-        }
+        val activeChecks = activeViolations.values.toList()
+        if (activeChecks.isEmpty()) return
 
-        val positions = recent
+        val positions = activeChecks
             .flatMap { listOf(it.topLeft, it.topRight, it.bottomLeft, it.bottomRight) }
             .distinct()
 
@@ -340,7 +377,7 @@ class ToricCodeSkimmingDetector(
         val event = SkimmingEvent(
             eventId = "SKIM_${UUID.randomUUID()}",
             detectedAt = now,
-            violatedParityChecks = recent,
+            violatedParityChecks = activeChecks,
             affectedSensors = positions,
             severity = severity,
             status = EventStatus.DETECTED
@@ -351,29 +388,32 @@ class ToricCodeSkimmingDetector(
             triggerAlert(event)
         }
 
-        processingScope.launch { _eventFlow.emit(event) }
+        _eventFlow.emit(event)
     }
 
     private fun triggerAlert(event: SkimmingEvent) {
         logger("[ALERT] Skimming detected")
         logger("Severity: ${event.severity}")
         logger("Sensors: ${event.affectedSensors}")
-        logger("Checks: ${event.violatedParityChecks.size} violations in window")
+        logger("Checks: ${event.violatedParityChecks.size} active violated plaquettes")
     }
 
-    fun getStatistics(): Map<String, Any> = mapOf(
+    private fun buildStatisticsMap(): Map<String, Any> = mapOf(
         "gridSize" to "${gridWidth}x${gridHeight}",
-        "registeredSensors" to sensorGrid.flatten().count { it != null },
-        "activeSensors" to sensorGrid.flatten().count { it?.isActive == true },
-        "parityChecksPerformed" to parityCheckHistory.size,
-        "violationsDetected" to parityCheckHistory.count { it.isViolated },
+        "registeredSensors" to sensorNodes.size,
+        "activeSensors" to sensorNodes.values.count { it.isActive },
+        "activeViolations" to activeViolations.size,
+        "parityChecksPerformed" to totalChecksPerformed,
+        "violationsDetected" to totalViolationsDetected,
         "eventsGenerated" to eventList.size,
         "latestSeverity" to (eventList.lastOrNull()?.severity ?: SeverityLevel.LOW)
     )
 
+    fun getStatistics(): Map<String, Any> = latestStats
+
     fun shutdown() {
         readingChannel.close()
-        processingScope.coroutineContext.cancel()
+        processingScope.cancel()
     }
 }
 
@@ -402,10 +442,9 @@ suspend fun runDetectorDemo(log: (String) -> Unit) {
     }
     log("16 sensors registered")
 
-    // --- フィルター設定 ---
-    // 手元にある正規のカードリーダー等の MAC をここに登録すると検知対象から除外される
+    // Trusted card reader MAC filter
     val filter = DeviceFilter()
-    // 例: filter.addTrustedMac("11:22:33:44:55:66")
+    // Example: filter.addTrustedMac("11:22:33:44:55:66")
 
     val scanner = BleScanner(
         onReadingReceived = { reading ->
@@ -418,7 +457,6 @@ suspend fun runDetectorDemo(log: (String) -> Unit) {
     scanner.startScan()
     for (i in 0 until 16) {
         val mac = "AA:BB:CC:DD:EE:%02X".format(i)
-        // フィルターを通過した場合のみスキャナーに渡す
         if (!filter.shouldIgnore(mac)) {
             scanner.onDeviceFound(mac, "SkimSensor_$i", rssi = -45 - i)
             scanner.onConnected(mac)
@@ -466,6 +504,6 @@ suspend fun runDetectorDemo(log: (String) -> Unit) {
 
     eventJob.cancel()
     detector.shutdown()
-    scope.coroutineContext.cancel()
+    scope.cancel()
     log("Shutdown completed")
 }
