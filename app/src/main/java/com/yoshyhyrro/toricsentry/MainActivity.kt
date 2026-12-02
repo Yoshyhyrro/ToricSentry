@@ -17,33 +17,49 @@ import com.yoshyhyrro.toricsentry.sensor.RealBleScanner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Collections
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val MAX_LOG_LINES = 300
+    }
+
+    private lateinit var runButton: Button
+    private lateinit var runQDeformedButton: Button
+    private lateinit var scanButton: Button
+    private lateinit var logText: TextView
+
+    private val logLines = ArrayDeque<String>(MAX_LOG_LINES)
     private var realScanner: RealBleScanner? = null
     private var isScanning = false
 
     private val requestPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-            val allGranted = grants.values.all { it }
-            if (allGranted) startRealScan()
-            else appendLog("権限が拒否されました。スキャンできません。")
+            val allGranted = grants.isNotEmpty() && grants.values.all { it }
+            if (allGranted) {
+                startRealScan()
+            } else {
+                updateScanButton(scanning = false)
+                appendLog("Bluetooth permission denied. Unable to start scan.")
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        val runButton        = findViewById<Button>(R.id.runDemoButton)
-        val runQDeformedButton = findViewById<Button>(R.id.runQDeformedDemoButton)
-        val scanButton       = findViewById<Button>(R.id.scanRealBleButton)
-        val logText          = findViewById<TextView>(R.id.logText)
+        runButton = findViewById(R.id.runDemoButton)
+        runQDeformedButton = findViewById(R.id.runQDeformedDemoButton)
+        scanButton = findViewById(R.id.scanRealBleButton)
+        logText = findViewById(R.id.logText)
+
+        updateScanButton(scanning = false)
 
         runButton.setOnClickListener {
             runDemo(
                 primaryButton = runButton,
                 secondaryButton = runQDeformedButton,
-                logText = logText,
                 startMessage = "Running detector demo..."
             ) { logs -> runDetectorDemo { line -> logs.add(line) } }
         }
@@ -52,48 +68,56 @@ class MainActivity : AppCompatActivity() {
             runDemo(
                 primaryButton = runQDeformedButton,
                 secondaryButton = runButton,
-                logText = logText,
                 startMessage = "Running Q-Deformed detector demo..."
             ) { logs -> runQDeformedDetectorDemo { line -> logs.add(line) } }
         }
 
         scanButton.setOnClickListener {
             if (isScanning) {
-                stopRealScan(scanButton)
+                stopRealScan()
             } else {
-                checkAndRequestBluetoothPermissions(scanButton)
+                checkAndRequestBluetoothPermissions()
             }
         }
 
-        // logText 参照を保持してスキャン結果を追記できるようにする
         realScanner = RealBleScanner(
             context = this,
-            filter  = DeviceFilter(),
-            onResult = { line ->
-                runOnUiThread {
-                    logText.append("$line\n")
-                }
-            }
+            filter = DeviceFilter(),
+            onResult = { line -> appendLog(line) }
         )
     }
 
-    // --- BLE 実スキャン ---
+    override fun onStop() {
+        super.onStop()
+        if (isScanning) {
+            stopRealScan()
+        }
+    }
 
-    private fun checkAndRequestBluetoothPermissions(scanButton: Button) {
+    override fun onDestroy() {
+        realScanner?.stopScan()
+        realScanner = null
+        super.onDestroy()
+    }
+
+    private fun checkAndRequestBluetoothPermissions() {
         val needed = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (!hasPermission(Manifest.permission.BLUETOOTH_SCAN))
+                if (!hasPermission(Manifest.permission.BLUETOOTH_SCAN)) {
                     add(Manifest.permission.BLUETOOTH_SCAN)
-                if (!hasPermission(Manifest.permission.BLUETOOTH_CONNECT))
+                }
+                if (!hasPermission(Manifest.permission.BLUETOOTH_CONNECT)) {
                     add(Manifest.permission.BLUETOOTH_CONNECT)
+                }
             } else {
-                if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION))
+                if (!hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)) {
                     add(Manifest.permission.ACCESS_FINE_LOCATION)
+                }
             }
         }
+
         if (needed.isEmpty()) {
             startRealScan()
-            updateScanButton(scanButton, scanning = true)
         } else {
             requestPermissions.launch(needed.toTypedArray())
         }
@@ -101,59 +125,76 @@ class MainActivity : AppCompatActivity() {
 
     private fun startRealScan() {
         isScanning = true
-        findViewById<Button>(R.id.scanRealBleButton).also {
-            updateScanButton(it, scanning = true)
-        }
-        findViewById<TextView>(R.id.logText).text = "BLE スキャン中...\n"
+        updateScanButton(scanning = true)
+        resetLog("BLE scanning...")
         realScanner?.startScan()
     }
 
-    private fun stopRealScan(scanButton: Button) {
+    private fun stopRealScan() {
         isScanning = false
-        updateScanButton(scanButton, scanning = false)
+        updateScanButton(scanning = false)
         realScanner?.stopScan()
     }
 
-    private fun updateScanButton(btn: Button, scanning: Boolean) {
+    private fun updateScanButton(scanning: Boolean) {
         if (scanning) {
-            btn.text = "■ BLE スキャン停止"
-            btn.backgroundTintList = getColorStateList(android.R.color.holo_red_dark)
+            scanButton.text = "Stop BLE Scan"
+            scanButton.backgroundTintList = getColorStateList(android.R.color.holo_red_dark)
         } else {
-            btn.text = "▶ BLE スキャン開始"
-            btn.backgroundTintList = getColorStateList(android.R.color.holo_green_dark)
+            scanButton.text = "Start BLE Scan"
+            scanButton.backgroundTintList = getColorStateList(android.R.color.holo_green_dark)
         }
     }
 
-    private fun appendLog(line: String) {
-        runOnUiThread { findViewById<TextView>(R.id.logText).append("$line\n") }
+    private fun resetLog(initialLine: String) {
+        if (isFinishing || isDestroyed) return
+        logLines.clear()
+        logLines.addLast(initialLine)
+        logText.text = initialLine
     }
 
-    private fun hasPermission(permission: String) =
-        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+    private fun appendLog(line: String) {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (logLines.size >= MAX_LOG_LINES) {
+                logLines.removeFirst()
+            }
+            logLines.addLast(line)
+            logText.text = logLines.joinToString(separator = "\n")
+        }
+    }
 
-    // --- デモ実行 ---
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
     private fun runDemo(
         primaryButton: Button,
         secondaryButton: Button,
-        logText: TextView,
         startMessage: String,
         block: suspend (MutableList<String>) -> Unit
     ) {
+        if (isScanning) {
+            stopRealScan()
+        }
+
         primaryButton.isEnabled = false
         secondaryButton.isEnabled = false
-        logText.text = "$startMessage\n"
+        resetLog(startMessage)
 
         lifecycleScope.launch(Dispatchers.Default) {
-            val logs = mutableListOf<String>()
+            val logs = Collections.synchronizedList(mutableListOf<String>())
             block(logs)
+            val combined = synchronized(logs) { logs.joinToString(separator = "\n") }
 
             withContext(Dispatchers.Main) {
-                logText.text = logs.joinToString(separator = "\n")
+                if (isFinishing || isDestroyed) return@withContext
+                logLines.clear()
+                combined.lines().takeLast(MAX_LOG_LINES).forEach { logLines.addLast(it) }
+                logText.text = logLines.joinToString(separator = "\n")
                 primaryButton.isEnabled = true
                 secondaryButton.isEnabled = true
             }
         }
     }
 }
-
