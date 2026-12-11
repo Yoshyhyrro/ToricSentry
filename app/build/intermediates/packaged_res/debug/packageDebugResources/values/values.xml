@@ -1,7 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources xmlns:ns1="http://schemas.android.com/tools">
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="app_name">ToricSentry</string>
+    <string name="btn_run_detector_demo">Run Detector Demo</string>
+    <string name="btn_run_q_deformed_demo">Run Q-Deformed Demo</string>
+    <string name="btn_start_ble_scan">Start BLE Scan</string>
+    <string name="btn_stop_ble_scan">Stop BLE Scan</string>
+    <string name="log_ready">Ready</string>
     <style name="Theme.ToricSentry" parent="Theme.Material3.DayNight.NoActionBar">
-        <item name="android:statusBarColor" ns1:targetApi="l">@android:color/transparent</item>
+        <item name="android:statusBarColor" tools:targetApi="l">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar" tools:targetApi="m">?attr/isLightTheme</item>
     </style>
 </resources>
